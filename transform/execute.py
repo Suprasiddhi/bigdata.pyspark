@@ -15,15 +15,6 @@ def load_and_clean(spark, input_dir, output_dir):
         T.StructField("name", T.StringType(), False),
         T.StructField("popularity", T.IntegerType(), False)
     ])
-
-    albums_schema = T.StructType([
-        T.StructField("id", T.StringType(), False),
-        T.StructField("name", T.StringType(), True),
-        T.StructField("release_date", T.StringType(), True),
-        T.StructField("total_tracks", T.IntegerType(), True),
-        T.StructField("album_type", T.StringType(), True),
-        T.StructField("artist_id", T.StringType(), True)
-    ])
     
     recommendations_schema = T.StructType([
         T.StructField("id", T.StringType(), False),
@@ -50,66 +41,77 @@ def load_and_clean(spark, input_dir, output_dir):
         T.StructField("liveness", T.FloatType(), True),
         T.StructField("valence", T.FloatType(), True),
         T.StructField("tempo", T.FloatType(), True),
-        T.StructField("time_signature", T.IntegerType(), True)
+        T.StructField("time_signature", T.IntegerType(), True),
+        T.StructField("album_id", T.StringType(), True)
     ])
     
-    # Load data
+    # Load files
     artists_df = spark.read.schema(artists_schema).csv(os.path.join(input_dir, "artists.csv"), header=True)
-    albums_df = spark.read.schema(albums_schema).csv(os.path.join(input_dir, "albums.csv"), header=True)
     recommendations_df = spark.read.schema(recommendations_schema).json(os.path.join(input_dir, "fixed_da.json"))
     tracks_df = spark.read.schema(track_schema).csv(os.path.join(input_dir, "tracks.csv"), header=True)
 
     # Clean data
     artists_df = artists_df.dropDuplicates(["id"]).filter("id is not null")
-    albums_df = albums_df.dropDuplicates(["id"]).filter("id is not null")
     tracks_df = tracks_df.dropDuplicates(["id"]).filter("id is not null")
     recommendations_df = recommendations_df.dropDuplicates(["id"]).filter("id is not null")
 
-    # Convert id_artists to array
-    tracks_df = tracks_df.withColumn("id_artists", F.split(F.col("id_artists"), ","))
-
     # Save cleaned data
     artists_df.write.mode("overwrite").parquet(os.path.join(output_dir, "artists"))
-    albums_df.write.mode("overwrite").parquet(os.path.join(output_dir, "albums"))
     tracks_df.write.mode("overwrite").parquet(os.path.join(output_dir, "tracks"))
     recommendations_df.write.mode("overwrite").parquet(os.path.join(output_dir, "recommendations"))
+    print("Stage1: Cleaned data saved")
+    return artists_df, tracks_df, recommendations_df
 
-    return artists_df, albums_df, tracks_df, recommendations_df
+def create_master_table(artists_df, tracks_df, recommendations_df, output_dir):
+    tracks_df = tracks_df.withColumn("id_artists_array", F.from_json(F.col("id_artists"), F.ArrayType(F.StringType())))
+    exploded_tracks = tracks_df.select("id", "name", "popularity", "id_artists_array") \
+                               .withColumn("artist_id", F.explode(F.col("id_artists_array")))
 
-def create_master_table(artists_df, albums_df, tracks_df, rec_df, output_dir):
-    exploded_tracks = tracks_df.withColumn("artist_id", F.explode(F.col("id_artists")))
-
-    artists_df_renamed = artists_df.withColumnRenamed("id", "artist_ref_id") \
-                                   .withColumnRenamed("name", "artist_name") \
-                                   .withColumnRenamed("popularity", "artist_popularity")
-
-    albums_df_renamed = albums_df.withColumnRenamed("id", "album_id") \
-                                 .withColumnRenamed("name", "album_name")
-
-    rec_df_renamed = rec_df.withColumnRenamed("id", "rec_track_id")
-
-    master_df = exploded_tracks \
-        .join(artists_df_renamed, exploded_tracks.artist_id == artists_df_renamed.artist_ref_id, "left") \
-        .join(albums_df_renamed, exploded_tracks.album_id == albums_df_renamed.album_id, "left") \
-        .join(rec_df_renamed, exploded_tracks.id == rec_df_renamed.rec_track_id, "left") \
+    master_df = exploded_tracks.join(artists_df, exploded_tracks.artist_id == artists_df.id, "left") \
         .select(
-            "artist_id",
-            "artist_name",
-            "album_id",
-            "album_name",
             exploded_tracks.id.alias("track_id"),
-            exploded_tracks.name.alias("track_name")
+            exploded_tracks.name.alias("track_name"),
+            exploded_tracks.popularity.alias("track_popularity"),
+            artists_df.id.alias("artists_id"),
+            artists_df.name.alias("artists_name"),
+            artists_df.followers,
+            artists_df.genres,
+            artists_df.popularity.alias("artists_popularity")
+        )
+    
+    master_df = master_df.join(recommendations_df, master_df.artists_id == recommendations_df.id, "left") \
+        .select(
+            master_df.track_id,
+            master_df.track_name,
+            master_df.track_popularity,
+            master_df.artists_id.alias("artist_id"),
+            master_df.artists_name.alias("artist_name"),
+            master_df.followers,
+            master_df.genres,
+            master_df.artists_popularity.alias("artist_popularity"),
+            recommendations_df.related_ids
         )
 
-    master_df.write.mode("overwrite").parquet(os.path.join(output_dir, "master"))
+    master_df.write.mode("overwrite").parquet(os.path.join(output_dir, "stage2", "master_table"))
+    print("Stage 2: Master table saved")
 
 def create_additional_datasets(output_dir, artists_df, tracks_df, rec_df):
-    exploded_rec = rec_df.withColumn("recommended_id", F.explode("related_ids"))
-    exploded_rec.write.mode("overwrite").parquet(os.path.join(output_dir, "recommendation_exploded"))
+    exploded_rec = rec_df.withColumn("related_id", F.explode("related_ids")) \
+                         .select("id", "related_id")
+    exploded_rec.write.mode("overwrite").parquet(os.path.join(output_dir, "stage3", "recommendation_exploded"))
 
-    track_artist_map = tracks_df.withColumn("artist_id", F.explode("id_artists")) \
-                                .select("id", "artist_id")
-    track_artist_map.write.mode("overwrite").parquet(os.path.join(output_dir, "track_artist_mapping"))
+    exploded_tracks = tracks_df.withColumn("id_artists_array", F.from_json(F.col("id_artists"), T.ArrayType(T.StringType()))) \
+                               .withColumn("artists_id", F.explode("id_artists_array")) \
+                               .select("id", "artists_id")
+    exploded_tracks.write.mode("overwrite").parquet(os.path.join(output_dir, "stage3", "artist_track"))
+
+    tracks_metadata = tracks_df.select("id", "name", "popularity", "duration_ms", "danceability", "energy", "tempo")
+    tracks_metadata.write.mode("overwrite").parquet(os.path.join(output_dir, "stage3", "track_metadata"))
+
+    artists_metadata = artists_df.select("id", "name", "followers", "popularity")
+    artists_metadata.write.mode("overwrite").parquet(os.path.join(output_dir, "stage3", "artists_metadata"))
+
+    print("Stage 3: Query-optimized tables saved")
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
@@ -120,8 +122,9 @@ if __name__ == "__main__":
     output_path = sys.argv[2]
 
     spark = create_spark_session()
-    artists_df, albums_df, tracks_df, rec_df = load_and_clean(spark, input_path, output_path)
-    create_master_table(artists_df, albums_df, tracks_df, rec_df, output_path)
-    create_additional_datasets(output_path, artists_df, tracks_df, rec_df)
-    print("✅ Transformation completed!")
 
+    artists_df, tracks_df, rec_df = load_and_clean(spark, input_path, output_path)
+    create_master_table(artists_df, tracks_df, rec_df, output_path)
+    create_additional_datasets(output_path, artists_df, tracks_df, rec_df)
+
+    print("Transformation completed!")
